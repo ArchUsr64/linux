@@ -12,6 +12,7 @@
 #include <linux/delay.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/pm_runtime.h>
 #include <linux/property.h>
 #include <linux/spi/spi.h>
 
@@ -20,6 +21,7 @@
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_damage_helper.h>
 #include <drm/drm_drv.h>
+#include <drm/drm_fb_helper.h>
 #include <drm/drm_fbdev_dma.h>
 #include <drm/drm_fb_dma_helper.h>
 #include <drm/drm_framebuffer.h>
@@ -67,7 +69,7 @@ MODULE_PARM_DESC(clear_on_close,
 static int refresh_mode_init = -1;
 module_param(refresh_mode_init, int, 0644);
 MODULE_PARM_DESC(refresh_mode_init,
-		 "Skip baseline establishment on first enable (-1=disabled, 0/partial, 1=full, 2=fast)");
+		 "Skip baseline establishment on first enable (-1=disabled, 0=partial, 1=full, 2=fast)");
 
 /* -----------------------------------------------------------------------
  * SSD16xx family common: commands, data values, and bit definitions.
@@ -76,6 +78,7 @@ MODULE_PARM_DESC(refresh_mode_init,
 
 /* SPI command codes (common) */
 #define SSD16XX_CMD_DRIVER_OUTPUT_CONTROL		0x01
+#define SSD16XX_CMD_DEEP_SLEEP_MODE			0x10
 #define SSD16XX_CMD_DATA_ENTRY_MODE			0x11
 #define SSD16XX_CMD_SW_RESET				0x12
 #define SSD16XX_CMD_MASTER_ACTIVATION			0x20
@@ -87,6 +90,9 @@ MODULE_PARM_DESC(refresh_mode_init,
 #define SSD16XX_CMD_SET_RAM_Y_ADDRESS_START_END		0x45
 #define SSD16XX_CMD_SET_RAM_X_ADDRESS_COUNTER		0x4E
 #define SSD16XX_CMD_SET_RAM_Y_ADDRESS_COUNTER		0x4F
+
+/* Runtime PM autosuspend delay (ms): keep display active across typical gaps */
+#define SSD16XX_PM_AUTOSUSPEND_DELAY_MS			35000
 
 /*
  * Data Entry Mode (command 0x11) AM/IDY/IDX bit encoding (common).
@@ -392,8 +398,10 @@ struct ssd16xx_panel {
 	bool reinit_pending;      /* HW re-init required after orientation change */
 	bool init_refresh_pending; /* First frame after refresh_mode_init enable */
 	bool first_clear_done;    /* clear_on_init has already fired once */
+	bool pm_force_suspended;  /* pm_runtime_force_suspend was called in pm_suspend */
 
 	int orientation;      /* Display orientation in degrees: 0/90/180/270 */
+	u8 deep_sleep_mode;   /* Deep sleep mode to use on next disable */
 	enum ssd16xx_refresh_mode refresh_mode; /* Active refresh mode */
 	bool fast_lut_pending; /* LUT pre-load needed before next fast refresh */
 
@@ -1479,11 +1487,11 @@ static void ssd16xx_plane_atomic_update(struct drm_plane *plane,
 	struct ssd16xx_error_ctx err = { .errno_code = 0 };
 	struct drm_framebuffer *fb = new_state->fb;
 	struct drm_rect rect;
+	int ret;
 
-	drm_dbg(&panel->drm, "plane_atomic_update: fb=%p, initialized=%d\n",
-		fb, panel->initialized);
+	drm_dbg(&panel->drm, "plane_atomic_update: fb=%p\n", fb);
 
-	if (!fb || !panel->initialized)
+	if (!fb)
 		return;
 
 	/*
@@ -1492,6 +1500,12 @@ static void ssd16xx_plane_atomic_update(struct drm_plane *plane,
 	 */
 	if (panel->reinit_pending) {
 		drm_dbg(&panel->drm, "plane_atomic_update: skipping (reinit pending)\n");
+		return;
+	}
+
+	ret = pm_runtime_resume_and_get(panel->drm.dev);
+	if (ret < 0) {
+		drm_err(&panel->drm, "plane_atomic_update: failed to resume: %d\n", ret);
 		return;
 	}
 
@@ -1505,6 +1519,7 @@ static void ssd16xx_plane_atomic_update(struct drm_plane *plane,
 
 	drm_dbg(&panel->drm, "plane_atomic_update: calling fb_dirty rect=(%d,%d)-(%d,%d)\n",
 		rect.x1, rect.y1, rect.x2, rect.y2);
+
 	/*
 	 * When refresh_mode_init was set, use the specified mode for this first
 	 * frame only, then restore the user-configured refresh_mode so
@@ -1543,6 +1558,9 @@ static void ssd16xx_plane_atomic_update(struct drm_plane *plane,
 		panel->init_refresh_pending = false;
 		panel->border_waveform_pending = true;
 	}
+
+	pm_runtime_mark_last_busy(panel->drm.dev);
+	pm_runtime_put_autosuspend(panel->drm.dev);
 }
 
 static const struct drm_plane_helper_funcs ssd16xx_plane_helper_funcs = {
@@ -1594,11 +1612,17 @@ static void ssd16xx_crtc_atomic_enable(struct drm_crtc *crtc,
 {
 	struct ssd16xx_panel *panel = crtc_to_ssd16xx_panel(crtc);
 	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
-	struct drm_plane_state *plane_state;
 	int ret, idx;
 
 	if (!drm_dev_enter(&panel->drm, &idx))
 		return;
+
+	ret = pm_runtime_resume_and_get(panel->drm.dev);
+	if (ret < 0) {
+		drm_err(&panel->drm, "crtc_atomic_enable: failed to resume: %d\n", ret);
+		drm_dev_exit(idx);
+		return;
+	}
 
 	drm_dbg(&panel->drm, "atomic_enable: %dx%d\n",
 		crtc_state->mode.hdisplay, crtc_state->mode.vdisplay);
@@ -1606,43 +1630,38 @@ static void ssd16xx_crtc_atomic_enable(struct drm_crtc *crtc,
 	panel->width = crtc_state->mode.hdisplay;
 	panel->height = crtc_state->mode.vdisplay;
 
-	ret = ssd16xx_hw_init(panel);
-	if (ret) {
-		drm_err(&panel->drm, "crtc_atomic_enable: HW init failed: %d\n", ret);
-		goto out;
+	/*
+	 * pm_runtime_resume_and_get() triggers pm_runtime_resume which runs
+	 * hw_init and sets initialized. If runtime PM is disabled the callback
+	 * never fires, so fall back to running hw_init directly here.
+	 */
+	if (!panel->initialized) {
+		ret = ssd16xx_hw_init(panel);
+		if (ret) {
+			drm_err(&panel->drm, "crtc_atomic_enable: HW init failed: %d\n", ret);
+			goto out;
+		}
+		panel->initialized = true;
 	}
-
-	panel->initialized = true;
 
 	/* Clear display on first app launch if configured */
 	ssd16xx_clear_display_on_init(panel);
 
 	/*
-	 * If refresh_mode_init is set, skip baseline establishment and use the
-	 * configured refresh mode directly (e.g. to avoid a full refresh flash
-	 * when resuming with preserved RAM content).
+	 * If refresh_mode_init is set, arm init_refresh_pending so
+	 * plane_atomic_update uses the specified mode for the first frame
+	 * then restores the user-configured refresh_mode.
 	 */
 	if (panel->refresh_mode_init >= 0) {
 		drm_dbg(&panel->drm,
-			"atomic_enable: refresh_mode_init=%d, skipping baseline\n",
+			"atomic_enable: refresh_mode_init=%d, using for first frame\n",
 			panel->refresh_mode_init);
 		panel->init_refresh_pending = true;
 	}
 
-	/* Draw FB if already attached (plane_atomic_update may have run first). */
-	plane_state = drm_atomic_get_new_plane_state(state, crtc->primary);
-	if (plane_state && plane_state->fb) {
-		struct drm_rect rect = {
-			.x1 = 0,
-			.y1 = 0,
-			.x2 = plane_state->fb->width,
-			.y2 = plane_state->fb->height,
-		};
-		ssd16xx_fb_dirty(plane_state->fb, &rect, panel);
-		panel->last_fb = plane_state->fb;
-	}
-
 out:
+	pm_runtime_mark_last_busy(panel->drm.dev);
+	pm_runtime_put_autosuspend(panel->drm.dev);
 	drm_dev_exit(idx);
 }
 
@@ -1650,16 +1669,27 @@ static void ssd16xx_crtc_atomic_disable(struct drm_crtc *crtc,
 					struct drm_atomic_state *state)
 {
 	struct ssd16xx_panel *panel = crtc_to_ssd16xx_panel(crtc);
-	int idx;
+	int ret, idx;
 
 	if (!drm_dev_enter(&panel->drm, &idx))
 		return;
 
 	panel->init_refresh_pending = false;
-	panel->initialized = false;
 
-	/* Clear display on close if configured (before entering deep sleep) */
-	ssd16xx_clear_display_on_exit(panel);
+	/*
+	 * Clear the display if configured.  The panel may already be in deep
+	 * sleep (autosuspend fired while the user was reading), so wake it
+	 * first.  Use sync suspend after clear to bypass autosuspend and send
+	 * the deep sleep command immediately after the clear completes.
+	 */
+	if (panel->clear_on_close >= 0) {
+		ret = pm_runtime_resume_and_get(panel->drm.dev);
+		if (ret >= 0) {
+			ssd16xx_clear_display_on_exit(panel);
+			/* sync suspend — bypass autosuspend after app close */
+			pm_runtime_put_sync_suspend(panel->drm.dev);
+		}
+	}
 
 	drm_dev_exit(idx);
 }
@@ -1677,14 +1707,20 @@ static void ssd16xx_crtc_atomic_flush(struct drm_crtc *crtc,
 	struct drm_rect full;
 	int ret, idx;
 
-	if (!panel->reinit_pending || !panel->initialized)
+	if (!panel->reinit_pending)
 		return;
 
 	if (!drm_dev_enter(&panel->drm, &idx))
 		return;
 
+	ret = pm_runtime_resume_and_get(panel->drm.dev);
+	if (ret < 0) {
+		drm_err(&panel->drm, "atomic_flush: failed to resume: %d\n", ret);
+		drm_dev_exit(idx);
+		return;
+	}
+
 	panel->reinit_pending = false;
-	panel->init_refresh_pending = false;
 
 	drm_dbg(&panel->drm, "atomic_flush: reinit, orientation=%u°\n",
 		panel->orientation);
@@ -1692,6 +1728,8 @@ static void ssd16xx_crtc_atomic_flush(struct drm_crtc *crtc,
 	ret = ssd16xx_hw_init(panel);
 	if (ret) {
 		drm_err(&panel->drm, "Orientation re-init failed: %d\n", ret);
+		pm_runtime_mark_last_busy(panel->drm.dev);
+		pm_runtime_put_autosuspend(panel->drm.dev);
 		drm_dev_exit(idx);
 		return;
 	}
@@ -1707,6 +1745,8 @@ static void ssd16xx_crtc_atomic_flush(struct drm_crtc *crtc,
 		panel->last_fb = fb;
 	}
 
+	pm_runtime_mark_last_busy(panel->drm.dev);
+	pm_runtime_put_autosuspend(panel->drm.dev);
 	drm_dev_exit(idx);
 }
 
@@ -2044,6 +2084,33 @@ static const u32 ssd16xx_formats[] = {
 
 DEFINE_DRM_GEM_FOPS(ssd16xx_fops);
 
+static int ssd16xx_drm_open(struct drm_device *drm, struct drm_file *file)
+{
+	struct ssd16xx_panel *panel = to_ssd16xx_panel(drm);
+
+	/*
+	 * Arm a full refresh for the first frame from each new client so that
+	 * any residual image left by the previous user is cleared.  Mirror the
+	 * crtc_atomic_enable guard: only arm when refresh_mode_init is set.
+	 */
+	if (panel->refresh_mode_init >= 0)
+		panel->init_refresh_pending = true;
+
+	return 0;
+}
+
+static void ssd16xx_drm_postclose(struct drm_device *drm, struct drm_file *file)
+{
+	struct ssd16xx_panel *panel = to_ssd16xx_panel(drm);
+
+	/*
+	 * If the client opened the device but closed without submitting any
+	 * frame, clear the pending flag so a subsequent client (e.g. the fbdev
+	 * fallback) does not get an unexpected full refresh.
+	 */
+	panel->init_refresh_pending = false;
+}
+
 static struct drm_driver ssd16xx_drm_driver = {
 	.driver_features = DRIVER_GEM | DRIVER_MODESET | DRIVER_ATOMIC,
 	.fops = &ssd16xx_fops,
@@ -2051,6 +2118,8 @@ static struct drm_driver ssd16xx_drm_driver = {
 	.desc = "DRM driver for SSD16xx e-paper controller family",
 	.major = 1,
 	.minor = 0,
+	.open = ssd16xx_drm_open,
+	.postclose = ssd16xx_drm_postclose,
 	DRM_GEM_DMA_DRIVER_OPS,
 	DRM_FBDEV_DMA_DRIVER_OPS,
 };
@@ -2059,6 +2128,17 @@ static const struct drm_mode_config_funcs ssd16xx_mode_config_funcs = {
 	.fb_create = drm_gem_fb_create_with_dirty,
 	.atomic_check = drm_atomic_helper_check,
 	.atomic_commit = drm_atomic_helper_commit,
+};
+
+/*
+ * Use the RPM commit-tail variant so that drm_atomic_helper_commit_modeset_enables
+ * (which calls crtc_atomic_enable) runs before drm_atomic_helper_commit_planes.
+ * This guarantees init_refresh_pending is armed before plane_atomic_update fires,
+ * so the first frame after CRTC enable always uses the configured init refresh mode
+ * rather than the default partial mode.
+ */
+static const struct drm_mode_config_helper_funcs ssd16xx_mode_config_helper_funcs = {
+	.atomic_commit_tail = drm_atomic_helper_commit_tail_rpm,
 };
 
 static int ssd16xx_probe(struct spi_device *spi)
@@ -2229,6 +2309,7 @@ static int ssd16xx_probe(struct spi_device *spi)
 		return ret;
 
 	drm->mode_config.funcs = &ssd16xx_mode_config_funcs;
+	drm->mode_config.helper_private = &ssd16xx_mode_config_helper_funcs;
 	drm->mode_config.min_width = min(panel->width, panel->height);
 	drm->mode_config.max_width = max(panel->width, panel->height);
 	drm->mode_config.min_height = min(panel->width, panel->height);
@@ -2284,6 +2365,12 @@ static int ssd16xx_probe(struct spi_device *spi)
 	if (ret)
 		return ret;
 
+	/* Default to runtime sleep mode (RAM retained if supported) */
+	panel->deep_sleep_mode = panel->controller_cfg->deep_sleep_mode_level1;
+	pm_runtime_enable(dev);
+	pm_runtime_set_autosuspend_delay(dev, SSD16XX_PM_AUTOSUSPEND_DELAY_MS);
+	pm_runtime_use_autosuspend(dev);
+
 	drm_dbg(drm, "SSD16xx e-paper display initialized (%dx%d, %d° rotation)\n",
 		panel->width, panel->height, panel->orientation);
 
@@ -2296,6 +2383,8 @@ static void ssd16xx_remove(struct spi_device *spi)
 {
 	struct ssd16xx_panel *panel = spi_get_drvdata(spi);
 
+	pm_runtime_dont_use_autosuspend(&spi->dev);
+	pm_runtime_disable(&spi->dev);
 	drm_dev_unplug(&panel->drm);
 	drm_atomic_helper_shutdown(&panel->drm);
 }
@@ -2304,8 +2393,123 @@ static void ssd16xx_shutdown(struct spi_device *spi)
 {
 	struct ssd16xx_panel *panel = spi_get_drvdata(spi);
 
+	pm_runtime_dont_use_autosuspend(&spi->dev);
+	pm_runtime_disable(&spi->dev);
 	drm_atomic_helper_shutdown(&panel->drm);
 }
+
+static int ssd16xx_pm_suspend(struct device *dev)
+{
+	struct drm_device *drm = dev_get_drvdata(dev);
+	struct ssd16xx_panel *panel = to_ssd16xx_panel(drm);
+	int ret;
+
+	/* System suspend: Mode 2 (max savings, RAM lost, full re-init on resume). */
+	panel->deep_sleep_mode = panel->controller_cfg->deep_sleep_mode_level2;
+	dev_dbg(dev, "system suspend: entering deep sleep mode 0x%02x\n",
+		panel->deep_sleep_mode);
+
+	ret = drm_mode_config_helper_suspend(drm);
+	if (ret)
+		return ret;
+
+	/*
+	 * With per-update PM gating the panel may already be in MODE_1 deep
+	 * sleep (autosuspend fired while the user was reading).
+	 * pm_runtime_force_suspend() skips its callback when the device is
+	 * already RPM_SUSPENDED, so MODE_2 would never reach the hardware.
+	 *
+	 * Per the datasheet, HWRESET is the only way to exit deep sleep (SPI
+	 * is unresponsive in both modes).  After the reset, MODE_2 can be
+	 * sent immediately — no full hw_init is required.  The RPM state
+	 * remains RPM_SUSPENDED; pm_runtime_force_suspend() is skipped since
+	 * the device is already in the right state.
+	 */
+	if (pm_runtime_status_suspended(dev)) {
+		struct ssd16xx_error_ctx err = { .errno_code = 0 };
+
+		dev_dbg(dev, "system suspend: upgrading MODE_1 -> MODE_2 via HWRESET\n");
+		ssd16xx_hw_reset(panel);
+		ssd16xx_send_cmd(panel, SSD16XX_CMD_DEEP_SLEEP_MODE, &err);
+		ssd16xx_send_data(panel, panel->controller_cfg->deep_sleep_mode_level2, &err);
+		panel->pm_force_suspended = false;  /* Skip force_resume on resume */
+		return err.errno_code;
+	}
+
+	/* Force runtime-suspended state for clean resume. */
+	pm_runtime_force_suspend(dev);
+	panel->pm_force_suspended = true;  /* Resume must call force_resume */
+
+	return 0;
+}
+
+static int ssd16xx_pm_resume(struct device *dev)
+{
+	struct drm_device *drm = dev_get_drvdata(dev);
+	struct ssd16xx_panel *panel = to_ssd16xx_panel(drm);
+
+	dev_dbg(dev, "system resume: restoring state\n");
+
+	/*
+	 * Only call force_resume if we actually called force_suspend during
+	 * system suspend. The MODE_1->MODE_2 upgrade path skips force_suspend
+	 * since the device is already RPM_SUSPENDED.
+	 */
+	if (panel->pm_force_suspended) {
+		pm_runtime_force_resume(dev);
+		panel->pm_force_suspended = false;
+	}
+
+	/* Restore Mode 1 (RAM retained) for subsequent runtime PM cycles. */
+	panel->deep_sleep_mode = panel->controller_cfg->deep_sleep_mode_level1;
+
+	return drm_mode_config_helper_resume(drm);
+}
+
+static int ssd16xx_pm_runtime_suspend(struct device *dev)
+{
+	struct ssd16xx_panel *panel = to_ssd16xx_panel(dev_get_drvdata(dev));
+	struct ssd16xx_error_ctx err = { .errno_code = 0 };
+
+	dev_dbg(dev, "runtime suspend: entering deep sleep mode 0x%02x\n",
+		panel->deep_sleep_mode);
+
+	ssd16xx_send_cmd(panel, SSD16XX_CMD_DEEP_SLEEP_MODE, &err);
+	ssd16xx_send_data(panel, panel->deep_sleep_mode, &err);
+	panel->initialized = false;
+
+	return err.errno_code;
+}
+
+static int ssd16xx_pm_runtime_resume(struct device *dev)
+{
+	struct ssd16xx_panel *panel = to_ssd16xx_panel(dev_get_drvdata(dev));
+	int ret;
+
+	dev_dbg(dev, "runtime resume: initialized=%d%s\n",
+		panel->initialized,
+		!panel->initialized ? " (running hw_init)" : "");
+
+	/*
+	 * pm_runtime_suspend clears initialized after sending the deep sleep
+	 * command.  If a new app opens before the suspend fires (the put was
+	 * cancelled), initialized is still true and hw_init is unnecessary.
+	 */
+	if (!panel->initialized) {
+		ret = ssd16xx_hw_init(panel);
+		if (ret)
+			return ret;
+
+		panel->initialized = true;
+	}
+
+	return 0;
+}
+
+static const struct dev_pm_ops ssd16xx_pm_ops = {
+	SYSTEM_SLEEP_PM_OPS(ssd16xx_pm_suspend, ssd16xx_pm_resume)
+	RUNTIME_PM_OPS(ssd16xx_pm_runtime_suspend, ssd16xx_pm_runtime_resume, NULL)
+};
 
 static const struct of_device_id ssd16xx_of_match[] = {
 	{ .compatible = "gooddisplay,gdey042t81", .data = (void *)GDEY042T81 },
@@ -2323,6 +2527,7 @@ static struct spi_driver ssd16xx_spi_driver = {
 	.driver = {
 		.name = "ssd16xx",
 		.of_match_table = ssd16xx_of_match,
+		.pm = pm_ptr(&ssd16xx_pm_ops),
 	},
 	.probe = ssd16xx_probe,
 	.remove = ssd16xx_remove,
