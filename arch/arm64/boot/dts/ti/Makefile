@@ -78,6 +78,9 @@ dtb-$(CONFIG_ARCH_K3) += k3-am62l3-minimal.dtb
 # Overlays for AM62Lx EVM
 dtb-$(CONFIG_ARCH_K3) += k3-am62l3-evm-epaper-gdey042t81.dtbo
 
+# Overlays for AM62Lx Badge
+dtb-$(CONFIG_ARCH_K3) += k3-am62l3-badge-epaper-gdey042t81.dtbo
+
 # Boards with AM62Px SoC
 dtb-$(CONFIG_ARCH_K3) += k3-am62p5-sk.dtb
 dtb-$(CONFIG_ARCH_K3) += k3-am62p5-sk-ecap-capture.dtbo
@@ -296,6 +299,8 @@ k3-am62a7-sk-ethfw-dtbs := k3-am62a7-sk.dtb \
 k3-am62a7-sk-hdmi-audio-dtbs := k3-am62a7-sk.dtb k3-am62x-sk-hdmi-audio.dtbo
 k3-am62l3-evm-epaper-gdey042t81-dtbs := k3-am62l3-evm.dtb \
 	k3-am62l3-evm-epaper-gdey042t81.dtbo
+k3-am62l3-badge-epaper-gdey042t81-dtbs := k3-am62l3-badge.dtb \
+	k3-am62l3-badge-epaper-gdey042t81.dtbo
 k3-am62p5-sk-csi2-imx219-dtbs := k3-am62p5-sk.dtb \
 	k3-am62x-sk-csi2-imx219.dtbo
 k3-am62p5-sk-csi2-ov5640-dtbs := k3-am62p5-sk.dtb \
@@ -464,6 +469,7 @@ dtb- += k3-am625-beagleplay-csi2-ov5640.dtb \
 	k3-am62a7-sk-ethfw.dtb \
 	k3-am62a7-sk-hdmi-audio.dtb \
 	k3-am62l3-evm-epaper-gdey042t81.dtb \
+	k3-am62l3-badge-epaper-gdey042t81.dtb \
 	k3-am62p5-sk-csi2-imx219.dtb \
 	k3-am62p5-sk-csi2-ov5640.dtb \
 	k3-am62p5-sk-csi2-tevi-ov5640.dtb \
