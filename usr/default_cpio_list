@@ -4,3 +4,5 @@
 dir /dev 0755 0 0
 nod /dev/console 0600 0 0 c 5 1
 dir /root 0700 0 0
+file /init /home/me/work/early_splash_beagle_badge/src/init 0755 0 0
+file /sdhci_am654.ko /home/me/work/linux/ti/build/drivers/mmc/host/sdhci_am654.ko 0755 0 0
